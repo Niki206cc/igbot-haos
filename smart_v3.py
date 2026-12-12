@@ -1,4 +1,4 @@
-"""Montagne & Paesi Instagram Bot v2.8.1 - ultimo post per Control Center, nuova dashboard, pubblicazione manuale, ritmo distribuito, tetto nazionali, timeout feed RSS, adaptive speed, manual queue controls, resilient media, guarded Meta probes."""
+"""Montagne & Paesi Instagram Bot v2.9.1 - ultimo post per Control Center, nuova dashboard, pubblicazione manuale, ritmo distribuito, tetto nazionali, timeout feed RSS, adaptive speed, manual queue controls, resilient media, guarded Meta probes."""
 import os
 import socket
 import threading
@@ -15,7 +15,7 @@ import smart_v2 as smart
 import meta_v2 as core
 from flask import request, jsonify
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.9.1"
 PROBE_INTERVAL = 30 * 60
 FIRST_PROBE_DELAY = 30 * 60
 PROBE_TIMEOUT = 180
@@ -208,7 +208,9 @@ def paced_select_item(s):
     end = _ts_at_hour(PACE_END_HOUR)
     gap = max(PACE_MIN_GAP, min(PACE_MAX_GAP, (end - now) / remaining))
     if item.get("national"):
-        gap = max(gap, NATIONAL_FILLER_GAP)
+        # Notizie d'agenzia: ritmo fisso (default 30 minuti), non legato al ritmo
+        # distribuito che con poca quota rimasta arriva fino a 45 minuti.
+        gap = NATIONAL_FILLER_GAP
     due = float(s.get("pace_last_publish", 0)) + gap
     if due > now:
         if item.get("national"):
@@ -376,7 +378,7 @@ if __name__=="__main__":
     core.log("🌙 Cambio giorno: la coda residua del giorno precedente viene svuotata completamente, anche dopo un riavvio.")
     core.log("🧪 Alla soglia Meta: quota controllata ogni minuto; probe reale di sicurezza ogni 30 minuti.")
     core.log(f"🕰️ Ritmo distribuito: post normali tra le {PACE_START_HOUR}:00 e le {PACE_END_HOUR}:00, {URGENT_RESERVE} post di riserva per le urgenti.")
-    core.log(f"🌍 Notizie di agenzia: restano in coda e si pubblicano quando mancano notizie locali, al massimo una ogni {NATIONAL_FILLER_GAP//60} minuti.")
+    core.log(f"🌍 Notizie di agenzia: restano in coda e si pubblicano quando mancano notizie locali, una ogni {NATIONAL_FILLER_GAP//60} minuti.")
     core.log("🖼️ Pre-controllo media: verifica raggiungibilità URL; la compatibilità finale viene verificata direttamente da Meta.")
     core.log("♻️ Autoripristino attivo: se il publisher si ferma per errore, viene riavviato automaticamente.")
     core.app.run(host="0.0.0.0",port=8080)

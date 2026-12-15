@@ -1,4 +1,4 @@
-"""Montagne & Paesi Instagram Bot v2.9.2 - follower Instagram in testata, ultimo post per Control Center, nuova dashboard, pubblicazione manuale, ritmo distribuito, tetto nazionali, timeout feed RSS, adaptive speed, manual queue controls, resilient media, guarded Meta probes."""
+"""Montagne & Paesi Instagram Bot v2.9.3 - foto adattata automaticamente al formato Instagram, follower Instagram in testata, ultimo post per Control Center, nuova dashboard, pubblicazione manuale, ritmo distribuito, tetto nazionali, timeout feed RSS, adaptive speed, manual queue controls, resilient media, guarded Meta probes."""
 import os
 import socket
 import threading
@@ -15,7 +15,7 @@ import smart_v2 as smart
 import meta_v2 as core
 from flask import request, jsonify
 
-APP_VERSION = "2.9.2"
+APP_VERSION = "2.9.3"
 PROBE_INTERVAL = 30 * 60
 FIRST_PROBE_DELAY = 30 * 60
 PROBE_TIMEOUT = 180
@@ -85,6 +85,12 @@ _original_publish=core.publish
 def resilient_publish(token,user_id,article):
     try:return _original_publish(token,user_id,article)
     except Exception as e:
+        if is_unsupported_media_error(e) and not article.get("image_fitted") and article.get("image_url"):
+            # Ultimo tentativo: foto quadrata 1:1 con cornice, sempre accettata da Meta.
+            orig=article["image_url"];article=dict(article,original_image_url=orig,image_url=fitted_image_url(orig,1.0),image_fitted=True)
+            core.log("🖼️ Meta ha rifiutato la foto: riprovo con la versione adattata in formato quadrato.")
+            try:return _original_publish(token,user_id,article)
+            except Exception as e2:e=e2
         if is_unsupported_media_error(e):raise RuntimeError("SKIP_MEDIA_INVALID: "+str(e))
         if "media id is not available" in str(e).lower():raise RuntimeError("TEMP_META_MEDIA: "+str(e))
         raise
@@ -104,6 +110,44 @@ def resilient_build(item,entry=None):
             raise
         raise
 core.build_article=resilient_build
+
+# --- Foto adattata al formato Instagram (v2.9.3) ---------------------------------
+# Instagram accetta solo JPEG con proporzioni tra 4:5 (verticale) e 1.91:1 (orizzontale).
+# Se la foto dell'articolo è fuori da questi limiti (o non è JPEG) viene inserita,
+# senza tagliarla, in una cornice del formato consentito. La versione adattata è
+# generata dal servizio pubblico wsrv.nl, così Meta la può scaricare.
+from io import BytesIO
+from urllib.parse import quote
+import requests
+
+IMG_PROXY=os.getenv("IMG_PROXY","https://wsrv.nl/")
+IG_PAD_COLOR=os.getenv("IG_PAD_COLOR","ffffff").lstrip("#")
+IG_MIN_RATIO=0.8;IG_MAX_RATIO=1.91
+
+def image_info(url):
+    from PIL import Image
+    r=requests.get(url,timeout=20,headers={"User-Agent":"Mozilla/5.0"});r.raise_for_status()
+    im=Image.open(BytesIO(r.content))
+    return im.width/float(im.height),(im.format or "").upper()
+
+def fitted_image_url(url,ratio):
+    r=min(max(float(ratio),0.81),1.9)  # piccolo margine dentro i limiti di Meta
+    w=1080;h=int(round(w/r))
+    return f"{IMG_PROXY}?url={quote(url,safe='')}&w={w}&h={h}&fit=contain&cbg={IG_PAD_COLOR}&output=jpg&q=90"
+
+def ig_ready_build(item,entry=None):
+    a=resilient_build(item,entry)
+    url=a.get("image_url") or ""
+    if not url or url.startswith(IMG_PROXY):return a
+    try:ratio,fmt=image_info(url)
+    except Exception as e:
+        core.log(f"ℹ️ Controllo formato foto non riuscito ({e}): uso la foto originale.");return a
+    if IG_MIN_RATIO<=ratio<=IG_MAX_RATIO and fmt in ("JPEG","MPO"):return a
+    a["original_image_url"]=url;a["image_url"]=fitted_image_url(url,ratio);a["image_fitted"]=True
+    core.log(f"🖼️ Foto adattata per Instagram (proporzioni {ratio:.2f}:1, formato {fmt or '?'}): {a.get('title','')}")
+    return a
+core.build_article=ig_ready_build
+
 
 _original_rate=core.is_rate_limit_error
 def keep_alive_error(e):

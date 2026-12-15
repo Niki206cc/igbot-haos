@@ -151,6 +151,35 @@ def manual_publish():
     return jsonify({"ok": True})
 
 
+# --- Follower Instagram in testata ---------------------------------------------
+_profile_cache = {"t": 0, "data": None}
+PROFILE_TTL = 600  # secondi: Meta viene interrogata al massimo ogni 10 minuti
+
+
+@core.app.get("/ig_profile")
+def ig_profile():
+    now = time.time()
+    if _profile_cache["data"] and now - _profile_cache["t"] < PROFILE_TTL:
+        return jsonify(_profile_cache["data"])
+    cfg = core.load_config()
+    token = str(cfg.get("meta_access_token") or "")
+    uid = str(cfg.get("meta_ig_user_id") or core.DEFAULT_IG_USER_ID)
+    if not token:
+        return jsonify({"ok": False, "error": "Token Meta non configurato"})
+    try:
+        d = core.api(requests.get(f"{core.GRAPH_BASE}/v24.0/{uid}",
+                                  params={"fields": "username,followers_count,media_count", "access_token": token},
+                                  timeout=20))
+        data = {"ok": True, "username": d.get("username") or "",
+                "followers": d.get("followers_count"), "media": d.get("media_count")}
+        _profile_cache.update(t=now, data=data)
+        return jsonify(data)
+    except Exception as e:
+        if _profile_cache["data"]:
+            return jsonify(_profile_cache["data"])  # meglio il dato di qualche minuto fa che niente
+        return jsonify({"ok": False, "error": core.meta_diag(e)})
+
+
 # --- Nuova dashboard ------------------------------------------------------------
 core.PAGE = r'''<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>M&P · Instagram Bot</title>
@@ -163,6 +192,8 @@ header{background:linear-gradient(120deg,#16402c,#1f6f4a 60%,#2e9b67);color:#fff
 .pill{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;font-size:13px;font-weight:600;background:rgba(255,255,255,.16)}
 .dot{width:9px;height:9px;border-radius:50%;background:#bbb}.on .dot{background:#5df29a;box-shadow:0 0 0 3px rgba(93,242,154,.25)}.off .dot{background:#ff7b6b}
 .sp{flex:1}
+.igbox{display:flex;align-items:center;gap:12px;background:rgba(255,255,255,.14);border-radius:12px;padding:8px 12px}.igbox .fnum{font-size:22px;font-weight:800;line-height:1}.igbox .flab{font-size:11px;opacity:.85}
+.igbtn{display:inline-flex;align-items:center;gap:6px;text-decoration:none;color:#fff;font-weight:700;font-size:14px;padding:8px 12px;border-radius:9px;background:linear-gradient(45deg,#f09433,#dc2743 50%,#bc1888)}.igbtn:hover{filter:brightness(1.08)}
 main{max-width:1100px;margin:18px auto;padding:0 14px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
 .wide{grid-column:1/-1}.two{grid-column:span 2}
@@ -191,6 +222,8 @@ details>summary{cursor:pointer;font-weight:700;color:var(--mute);text-transform:
  <div class="brand">Montagne &amp; Paesi → Instagram<small>Versione {{v}} · API ufficiale Meta</small></div>
  <span id="stpill" class="pill off"><span class="dot"></span><span id="st">—</span></span>
  <div class="sp"></div>
+ <div class="igbox"><div><div class="fnum" id="igf">—</div><div class="flab">follower Instagram<span id="igu"></span></div></div>
+  <a class="igbtn" id="iglink" href="https://www.instagram.com/" target="_blank" rel="noopener">📷 Apri profilo</a></div>
  <form method="post" style="margin:0"><button class="btn g" formaction="/start">▶ Avvia</button> <button class="btn r" formaction="/stop">■ Ferma</button></form>
 </div></header>
 <main>
@@ -269,6 +302,14 @@ async function deleteSelected(){let links=[...document.querySelectorAll('.qsel:c
 async function clearQueue(){if(confirm('Cancellare tutti gli articoli in coda?')){await fetch('/clear_queue',{method:'POST'});qsig='';refresh()}}
 async function copyLog(){let txt=$('log').textContent,b=$('copybtn');try{await navigator.clipboard.writeText(txt);b.textContent='Copiato!'}catch(e){window.prompt('Copia manualmente il log:',txt)}setTimeout(()=>b.textContent='Copia log',1500)}
 async function clearLog(){await fetch('/clear_logs',{method:'POST'});refresh()}
+async function loadProfile(){
+ try{let p=await(await fetch('/ig_profile')).json();
+  if(p.ok){$('igf').textContent=p.followers==null?'—':Number(p.followers).toLocaleString('it-IT');
+   if(p.username){$('igu').textContent=' · @'+p.username;$('iglink').href='https://www.instagram.com/'+encodeURIComponent(p.username)+'/'}}
+  else{$('igf').textContent='—';$('igf').title=p.error||''}
+ }catch(e){}
+}
+loadProfile();setInterval(loadProfile,600000);
 document.querySelector('details').addEventListener('toggle',refresh);
 setInterval(refresh,2500);refresh();
 </script></body></html>'''

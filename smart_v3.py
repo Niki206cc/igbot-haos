@@ -1,4 +1,4 @@
-"""Montagne & Paesi Instagram Bot v2.9.4 - foto adattata automaticamente al formato Instagram, follower Instagram in testata, ultimo post per Control Center, nuova dashboard, pubblicazione manuale, ritmo distribuito, tetto nazionali, timeout feed RSS, adaptive speed, manual queue controls, resilient media, guarded Meta probes."""
+"""Montagne & Paesi Instagram Bot v2.9.5 - foto adattata automaticamente al formato Instagram, follower Instagram in testata, ultimo post per Control Center, nuova dashboard, pubblicazione manuale, ritmo distribuito, tetto nazionali, timeout feed RSS, adaptive speed, manual queue controls, resilient media, guarded Meta probes."""
 import os
 import socket
 import threading
@@ -15,7 +15,7 @@ import smart_v2 as smart
 import meta_v2 as core
 from flask import request, jsonify
 
-APP_VERSION = "2.9.4"
+APP_VERSION = "2.9.5"
 PROBE_INTERVAL = 30 * 60
 FIRST_PROBE_DELAY = 30 * 60
 PROBE_TIMEOUT = 180
@@ -83,17 +83,22 @@ def is_unsupported_media_error(e):
 
 _original_publish=core.publish
 def resilient_publish(token,user_id,article):
-    try:return _original_publish(token,user_id,article)
-    except Exception as e:
-        if is_unsupported_media_error(e) and not article.get("square_retry") and article.get("image_url"):
-            # Ultimo tentativo: foto quadrata 1:1 con cornice, sempre accettata da Meta.
-            orig=article.get("original_image_url") or article["image_url"];article=dict(article,original_image_url=orig,image_url=fitted_image_url(orig,1.0),image_fitted=True,square_retry=True)
-            core.log("🖼️ Meta ha rifiutato la foto: riprovo con la versione adattata in formato quadrato.")
-            try:return _original_publish(token,user_id,article)
-            except Exception as e2:e=e2
-        if is_unsupported_media_error(e):raise RuntimeError("SKIP_MEDIA_INVALID: "+str(e))
-        if "media id is not available" in str(e).lower():raise RuntimeError("TEMP_META_MEDIA: "+str(e))
-        raise
+    temp_ids=[article.get("wp_media_id")]
+    try:
+        try:return _original_publish(token,user_id,article)
+        except Exception as e:
+            if is_unsupported_media_error(e) and not article.get("square_retry") and article.get("image_url"):
+                # Ultimo tentativo: foto quadrata 1:1, sempre accettata da Meta.
+                orig=article.get("original_image_url") or article["image_url"];f=fitted_image(orig,1.0);temp_ids.append(f.get("wp_id"))
+                article=dict(article,original_image_url=orig,image_url=f["url"],image_fitted=True,square_retry=True)
+                core.log("🖼️ Meta ha rifiutato la foto: riprovo con la versione adattata in formato quadrato.")
+                try:return _original_publish(token,user_id,article)
+                except Exception as e2:e=e2
+            if is_unsupported_media_error(e):raise RuntimeError("SKIP_MEDIA_INVALID: "+str(e))
+            if "media id is not available" in str(e).lower():raise RuntimeError("TEMP_META_MEDIA: "+str(e))
+            raise
+    finally:
+        for mid in temp_ids:wp_delete(mid)  # Meta ha già copiato la foto: niente file temporanei nel sito
 core.publish=resilient_publish
 
 # Immagine assente: problema del singolo articolo, mai arrestare tutto il bot.
@@ -152,26 +157,64 @@ def make_ig_jpeg(im,ratio):
     canvas.paste(fg,((W-fg.width)//2,(H-fg.height)//2))
     out=BytesIO();canvas.save(out,"JPEG",quality=90);return out.getvalue()
 
-def upload_public(jpeg):
-    r=requests.post(IMG_UPLOAD_URL,data={"reqtype":"fileupload","time":IMG_UPLOAD_TIME},files={"fileToUpload":("instagram.jpg",jpeg,"image/jpeg")},timeout=60)
+BROWSER_UA={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
+
+def check_public_image(u):
+    chk=requests.get(u,timeout=20,headers=BROWSER_UA)
+    ct=str(chk.headers.get("Content-Type",""))
+    if chk.status_code!=200 or not ct.startswith("image/jpeg"):raise RuntimeError(f"immagine caricata non valida ({chk.status_code} {ct})")
+
+def wp_cfg():
+    c=core.load_config()
+    return (str(c.get("wp_url") or "https://www.montagneepaesi.com").rstrip("/"),str(c.get("wp_user") or ""),str(c.get("wp_app_password") or ""))
+
+def wp_upload(jpeg):
+    base,user,pw=wp_cfg()
+    if not user or not pw:return None
+    r=requests.post(f"{base}/wp-json/wp/v2/media",data=jpeg,auth=(user,pw),timeout=60,
+        headers=dict(BROWSER_UA,**{"Content-Type":"image/jpeg","Content-Disposition":f'attachment; filename="instagram-{int(time.time())}.jpg"'}))
+    if r.status_code>=300:raise RuntimeError(f"WordPress HTTP {r.status_code}: {r.text[:150]}")
+    d=r.json();u=str(d.get("source_url") or "")
+    if not u:raise RuntimeError("WordPress non ha restituito l'indirizzo della foto")
+    check_public_image(u)
+    return {"url":u,"wp_id":d.get("id")}
+
+def wp_delete(media_id):
+    if not media_id:return
+    try:
+        base,user,pw=wp_cfg()
+        requests.delete(f"{base}/wp-json/wp/v2/media/{media_id}",params={"force":"true"},auth=(user,pw),timeout=30,headers=BROWSER_UA)
+    except Exception as e:core.log(f"ℹ️ Foto temporanea WordPress {media_id} non eliminata: {e}")
+
+def litterbox_upload(jpeg):
+    r=requests.post(IMG_UPLOAD_URL,data={"reqtype":"fileupload","time":IMG_UPLOAD_TIME},files={"fileToUpload":("instagram.jpg",jpeg,"image/jpeg")},timeout=60,headers=BROWSER_UA)
     r.raise_for_status();u=r.text.strip()
     if not u.startswith("https://"):raise RuntimeError("risposta inattesa: "+u[:120])
-    chk=requests.get(u,timeout=20,headers={"User-Agent":"Mozilla/5.0"})
-    if chk.status_code!=200 or not str(chk.headers.get("Content-Type","")).startswith("image/"):raise RuntimeError(f"immagine caricata non raggiungibile ({chk.status_code})")
-    return u
+    check_public_image(u)
+    return {"url":u}
 
 def proxy_url(url,ratio):
     r=min(max(float(ratio),0.81),1.9);w=1080;h=int(round(w/r))
     return f"{IMG_PROXY}?url={quote(url,safe='')}&w={w}&h={h}&fit=contain&cbg={IG_PAD_COLOR or 'ffffff'}&output=jpg&q=90"
 
-def fitted_image_url(url,ratio=None,im=None):
+_wp_warned=[False]
+def fitted_image(url,ratio=None,im=None):
+    """Restituisce {"url":..., "wp_id":...} con un JPEG nel formato Instagram raggiungibile da Meta."""
     try:
         if im is None:im,_=download_image(url)
         if ratio is None:ratio=im.width/float(im.height)
-        return upload_public(make_ig_jpeg(im,ratio))
+        jpeg=make_ig_jpeg(im,ratio)
     except Exception as e:
-        core.log(f"⚠️ Caricamento foto adattata non riuscito ({e}): ripiego su wsrv.nl.")
-        return proxy_url(url,ratio if ratio is not None else 1.0)
+        core.log(f"⚠️ Creazione foto adattata non riuscita ({e}): ripiego su wsrv.nl.");return {"url":proxy_url(url,ratio or 1.0)}
+    try:
+        res=wp_upload(jpeg)
+        if res:return res
+        if not _wp_warned[0]:
+            _wp_warned[0]=True;core.log("ℹ️ Credenziali WordPress non impostate (Impostazioni): uso un host temporaneo esterno per la foto adattata.")
+    except Exception as e:core.log(f"⚠️ Caricamento foto su WordPress non riuscito ({e}).")
+    try:return litterbox_upload(jpeg)
+    except Exception as e:core.log(f"⚠️ Caricamento foto su host temporaneo non riuscito ({e}): ripiego su wsrv.nl.")
+    return {"url":proxy_url(url,ratio)}
 
 def ig_ready_build(item,entry=None):
     a=resilient_build(item,entry)
@@ -181,7 +224,7 @@ def ig_ready_build(item,entry=None):
     except Exception as e:
         core.log(f"ℹ️ Controllo formato foto non riuscito ({e}): uso la foto originale.");return a
     if IG_MIN_RATIO<=ratio<=IG_MAX_RATIO and fmt in ("JPEG","MPO"):return a
-    a["original_image_url"]=url;a["image_url"]=fitted_image_url(url,ratio,im);a["image_fitted"]=True
+    f=fitted_image(url,ratio,im);a["original_image_url"]=url;a["image_url"]=f["url"];a["wp_media_id"]=f.get("wp_id");a["image_fitted"]=True
     core.log(f"🖼️ Foto adattata per Instagram (proporzioni {ratio:.2f}:1, formato {fmt or '?'}): {a['image_url']}")
     return a
 core.build_article=ig_ready_build

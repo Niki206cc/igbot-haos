@@ -180,6 +180,23 @@ def ig_profile():
         return jsonify({"ok": False, "error": core.meta_diag(e)})
 
 
+# --- Credenziali WordPress per caricare le foto adattate -----------------------
+_orig_formcfg=core.formcfg
+def formcfg_wp():
+    c=_orig_formcfg()
+    if "wp_user" in request.form:c["wp_user"]=request.form.get("wp_user","").strip()
+    v=request.form.get("wp_app_password","").strip()
+    if v:c["wp_app_password"]=v
+    return c
+core.formcfg=formcfg_wp
+
+
+@core.app.get("/wp_status")
+def wp_status():
+    c = core.load_config()
+    return jsonify({"user": c.get("wp_user") or "", "has_password": bool(c.get("wp_app_password"))})
+
+
 # --- Nuova dashboard ------------------------------------------------------------
 core.PAGE = r'''<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>M&P · Instagram Bot</title>
@@ -257,6 +274,8 @@ details>summary{cursor:pointer;font-weight:700;color:var(--mute);text-transform:
   <div><label class="sub">WAHA URL</label><input name="waha_url" value="{{wu}}"></div>
   <div><label class="sub">Sessione WAHA</label><input name="waha_session" value="{{ws}}"></div>
   <div><label class="sub">Numero destinatario notifiche</label><input name="waha_number" value="{{wn}}"></div>
+  <div><label class="sub">WordPress utente (per le foto adattate)</label><input name="wp_user" id="wpUser" placeholder="nome utente WordPress"></div>
+  <div><label class="sub">WordPress password per le applicazioni</label><input type="password" name="wp_app_password" id="wpPw" placeholder="—"></div>
   <div><label class="sub">WAHA API Key</label><input type="password" name="waha_api_key" placeholder="{% if wk %}API Key salvata{% else %}API Key non configurata{% endif %}"></div>
  </div><button class="btn b" formaction="/save">Salva</button> <button class="btn" formaction="/preview">Anteprima</button> <button class="btn" formaction="/test_waha">Test WAHA</button></form></details></div>
 </main>
@@ -310,6 +329,7 @@ async function loadProfile(){
  }catch(e){}
 }
 loadProfile();setInterval(loadProfile,600000);
+fetch('/wp_status').then(r=>r.json()).then(w=>{$('wpUser').value=w.user||'';$('wpPw').placeholder=w.has_password?'Password salvata':'Password non configurata'}).catch(()=>{});
 document.querySelector('details').addEventListener('toggle',refresh);
 setInterval(refresh,2500);refresh();
 </script></body></html>'''

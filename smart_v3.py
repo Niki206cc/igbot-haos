@@ -1,4 +1,4 @@
-"""Montagne & Paesi Instagram Bot v2.9.3 - foto adattata automaticamente al formato Instagram, follower Instagram in testata, ultimo post per Control Center, nuova dashboard, pubblicazione manuale, ritmo distribuito, tetto nazionali, timeout feed RSS, adaptive speed, manual queue controls, resilient media, guarded Meta probes."""
+"""Montagne & Paesi Instagram Bot v2.9.4 - foto adattata automaticamente al formato Instagram, follower Instagram in testata, ultimo post per Control Center, nuova dashboard, pubblicazione manuale, ritmo distribuito, tetto nazionali, timeout feed RSS, adaptive speed, manual queue controls, resilient media, guarded Meta probes."""
 import os
 import socket
 import threading
@@ -15,7 +15,7 @@ import smart_v2 as smart
 import meta_v2 as core
 from flask import request, jsonify
 
-APP_VERSION = "2.9.3"
+APP_VERSION = "2.9.4"
 PROBE_INTERVAL = 30 * 60
 FIRST_PROBE_DELAY = 30 * 60
 PROBE_TIMEOUT = 180
@@ -85,9 +85,9 @@ _original_publish=core.publish
 def resilient_publish(token,user_id,article):
     try:return _original_publish(token,user_id,article)
     except Exception as e:
-        if is_unsupported_media_error(e) and not article.get("image_fitted") and article.get("image_url"):
+        if is_unsupported_media_error(e) and not article.get("square_retry") and article.get("image_url"):
             # Ultimo tentativo: foto quadrata 1:1 con cornice, sempre accettata da Meta.
-            orig=article["image_url"];article=dict(article,original_image_url=orig,image_url=fitted_image_url(orig,1.0),image_fitted=True)
+            orig=article.get("original_image_url") or article["image_url"];article=dict(article,original_image_url=orig,image_url=fitted_image_url(orig,1.0),image_fitted=True,square_retry=True)
             core.log("🖼️ Meta ha rifiutato la foto: riprovo con la versione adattata in formato quadrato.")
             try:return _original_publish(token,user_id,article)
             except Exception as e2:e=e2
@@ -111,40 +111,78 @@ def resilient_build(item,entry=None):
         raise
 core.build_article=resilient_build
 
-# --- Foto adattata al formato Instagram (v2.9.3) ---------------------------------
+# --- Foto adattata al formato Instagram (v2.9.4) ---------------------------------
 # Instagram accetta solo JPEG con proporzioni tra 4:5 (verticale) e 1.91:1 (orizzontale).
-# Se la foto dell'articolo è fuori da questi limiti (o non è JPEG) viene inserita,
-# senza tagliarla, in una cornice del formato consentito. La versione adattata è
-# generata dal servizio pubblico wsrv.nl, così Meta la può scaricare.
+# Se la foto dell'articolo è fuori da questi limiti (o non è JPEG) il bot crea da solo
+# un JPEG 1080 px: foto intera al centro, sfondo con la stessa foto ingrandita e sfocata.
+# Meta deve scaricarla da un indirizzo pubblico, quindi il JPEG viene caricato su
+# litterbox.catbox.moe (si cancella da solo dopo 24 ore). Se il caricamento fallisce
+# si usa come ripiego wsrv.nl.
 from io import BytesIO
 from urllib.parse import quote
 import requests
 
 IMG_PROXY=os.getenv("IMG_PROXY","https://wsrv.nl/")
-IG_PAD_COLOR=os.getenv("IG_PAD_COLOR","ffffff").lstrip("#")
+IMG_UPLOAD_URL=os.getenv("IMG_UPLOAD_URL","https://litterbox.catbox.moe/resources/internals/api.php")
+IMG_UPLOAD_TIME=os.getenv("IMG_UPLOAD_TIME","24h")
+IG_PAD_COLOR=os.getenv("IG_PAD_COLOR","").lstrip("#")  # vuoto = sfondo sfocato
 IG_MIN_RATIO=0.8;IG_MAX_RATIO=1.91
 
-def image_info(url):
+def download_image(url):
     from PIL import Image
     r=requests.get(url,timeout=20,headers={"User-Agent":"Mozilla/5.0"});r.raise_for_status()
-    im=Image.open(BytesIO(r.content))
-    return im.width/float(im.height),(im.format or "").upper()
+    im=Image.open(BytesIO(r.content));fmt=(im.format or "").upper();im.load()
+    return im,fmt
 
-def fitted_image_url(url,ratio):
-    r=min(max(float(ratio),0.81),1.9)  # piccolo margine dentro i limiti di Meta
-    w=1080;h=int(round(w/r))
-    return f"{IMG_PROXY}?url={quote(url,safe='')}&w={w}&h={h}&fit=contain&cbg={IG_PAD_COLOR}&output=jpg&q=90"
+def make_ig_jpeg(im,ratio):
+    from PIL import Image,ImageFilter,ImageEnhance
+    r=min(max(float(ratio),0.81),1.9)
+    W=1080;H=int(round(W/r))
+    if im.mode in ("RGBA","LA","P"):
+        im=im.convert("RGBA");bgw=Image.new("RGBA",im.size,(255,255,255,255));bgw.alpha_composite(im);im=bgw
+    im=im.convert("RGB")
+    if IG_PAD_COLOR:
+        canvas=Image.new("RGB",(W,H),"#"+IG_PAD_COLOR)
+    else:
+        sc=max(W/im.width,H/im.height);bg=im.resize((max(1,int(im.width*sc)+1),max(1,int(im.height*sc)+1)))
+        l=(bg.width-W)//2;t=(bg.height-H)//2;bg=bg.crop((l,t,l+W,t+H))
+        bg=bg.resize((W//8,H//8)).filter(ImageFilter.GaussianBlur(4)).resize((W,H))
+        canvas=ImageEnhance.Brightness(bg).enhance(0.6)
+    sc=min(W/im.width,H/im.height);fg=im.resize((max(1,int(im.width*sc)),max(1,int(im.height*sc))),Image.LANCZOS)
+    canvas.paste(fg,((W-fg.width)//2,(H-fg.height)//2))
+    out=BytesIO();canvas.save(out,"JPEG",quality=90);return out.getvalue()
+
+def upload_public(jpeg):
+    r=requests.post(IMG_UPLOAD_URL,data={"reqtype":"fileupload","time":IMG_UPLOAD_TIME},files={"fileToUpload":("instagram.jpg",jpeg,"image/jpeg")},timeout=60)
+    r.raise_for_status();u=r.text.strip()
+    if not u.startswith("https://"):raise RuntimeError("risposta inattesa: "+u[:120])
+    chk=requests.get(u,timeout=20,headers={"User-Agent":"Mozilla/5.0"})
+    if chk.status_code!=200 or not str(chk.headers.get("Content-Type","")).startswith("image/"):raise RuntimeError(f"immagine caricata non raggiungibile ({chk.status_code})")
+    return u
+
+def proxy_url(url,ratio):
+    r=min(max(float(ratio),0.81),1.9);w=1080;h=int(round(w/r))
+    return f"{IMG_PROXY}?url={quote(url,safe='')}&w={w}&h={h}&fit=contain&cbg={IG_PAD_COLOR or 'ffffff'}&output=jpg&q=90"
+
+def fitted_image_url(url,ratio=None,im=None):
+    try:
+        if im is None:im,_=download_image(url)
+        if ratio is None:ratio=im.width/float(im.height)
+        return upload_public(make_ig_jpeg(im,ratio))
+    except Exception as e:
+        core.log(f"⚠️ Caricamento foto adattata non riuscito ({e}): ripiego su wsrv.nl.")
+        return proxy_url(url,ratio if ratio is not None else 1.0)
 
 def ig_ready_build(item,entry=None):
     a=resilient_build(item,entry)
     url=a.get("image_url") or ""
-    if not url or url.startswith(IMG_PROXY):return a
-    try:ratio,fmt=image_info(url)
+    if not url or a.get("image_fitted"):return a
+    try:im,fmt=download_image(url);ratio=im.width/float(im.height)
     except Exception as e:
         core.log(f"ℹ️ Controllo formato foto non riuscito ({e}): uso la foto originale.");return a
     if IG_MIN_RATIO<=ratio<=IG_MAX_RATIO and fmt in ("JPEG","MPO"):return a
-    a["original_image_url"]=url;a["image_url"]=fitted_image_url(url,ratio);a["image_fitted"]=True
-    core.log(f"🖼️ Foto adattata per Instagram (proporzioni {ratio:.2f}:1, formato {fmt or '?'}): {a.get('title','')}")
+    a["original_image_url"]=url;a["image_url"]=fitted_image_url(url,ratio,im);a["image_fitted"]=True
+    core.log(f"🖼️ Foto adattata per Instagram (proporzioni {ratio:.2f}:1, formato {fmt or '?'}): {a['image_url']}")
     return a
 core.build_article=ig_ready_build
 
